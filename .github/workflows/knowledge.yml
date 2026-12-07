@@ -1,0 +1,23 @@
+name: Conversation vectorization
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Verify knowledge files
+        run: |
+          python -B -m unittest discover -s tests
+          python scripts/build_knowledge_skill.py --strict
+          git ls-files --error-unmatch -- docs/atoms/index.jsonl skills/conversation-vectorization/SKILL.md
+          git diff --exit-code -- docs/atoms/index.jsonl skills/conversation-vectorization/SKILL.md

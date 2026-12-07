@@ -1,0 +1,1 @@
+[DEC-01 | 확정 | docs/examples/sample-conversation.md] 팀 회의 기록은 UTF-8 텍스트로 저장한다.
