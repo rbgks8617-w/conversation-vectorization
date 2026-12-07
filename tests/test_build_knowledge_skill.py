@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
 
 
@@ -14,33 +15,46 @@ class BuildKnowledgeSkillTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.atoms = self.root / "docs" / "atoms"
         self.atoms.mkdir(parents=True)
-        relative_script = Path("scripts") / "build_knowledge_skill.py"
-        self.script = self.root / relative_script
-        self.script.parent.mkdir()
-        shutil.copyfile(Path(__file__).resolve().parents[1] / relative_script, self.script)
+        self.scripts = self.root / "scripts"
+        self.scripts.mkdir()
+        source = Path(__file__).resolve().parents[1] / "scripts"
+        for filename in ("build_knowledge_skill.py", "search_atoms.py"):
+            shutil.copyfile(source / filename, self.scripts / filename)
         self.outputs = (
             self.atoms / "index.jsonl",
             self.root / "skills" / "conversation-vectorization" / "SKILL.md",
         )
-        (self.atoms / "ARCH-01.txt").write_text(
-            "[ARCH-01 | 확정 | docs/ARCHITECTURE.md] 격리 경로\nIPC 허용 목록\n",
-            encoding="utf-8",
+        self.write_card("ARCH-01", "격리 경로\nIPC 허용 목록")
+
+    def write_card(self, atom_id, text, status="확정"):
+        (self.atoms / f"{atom_id}.txt").write_text(
+            f"[{atom_id} | {status} | docs/ARCHITECTURE.md] {text}\n", encoding="utf-8"
         )
 
-    def run_build(self):
+    def run_script(self, script, *args):
         return subprocess.run(
-            [sys.executable, "-X", "utf8", str(self.script), "--strict"],
+            [sys.executable, "-X", "utf8", str(self.scripts / script), *args],
             cwd=self.atoms,
             capture_output=True,
             encoding="utf-8",
             timeout=10,
         )
 
+    def run_build(self, *args):
+        return self.run_script("build_knowledge_skill.py", "--strict", *args)
+
+    def records(self):
+        return [json.loads(line) for line in self.outputs[0].read_text(encoding="utf-8").splitlines()]
+
     def test_creates_utf8_outputs_and_rebuilds_identically(self):
         result = self.run_build()
         self.assertEqual(result.returncode, 0, result.stderr)
         index, skill = (output.read_bytes() for output in self.outputs)
-        self.assertEqual(json.loads(index)["text"], "격리 경로 IPC 허용 목록")
+        atom = json.loads(index)
+        self.assertEqual(atom["text"], "격리 경로 IPC 허용 목록")
+        self.assertEqual(atom["char_count"], len(atom["text"]))
+        self.assertEqual(atom["content_hash"], sha256(atom["text"].encode("utf-8")).hexdigest()[:16])
+        self.assertIs(atom["active"], True)
         self.assertIn("원본 문서 없음", skill.decode("utf-8"))
         self.assertEqual(self.run_build().returncode, 0)
         self.assertEqual(tuple(output.read_bytes() for output in self.outputs), (index, skill))
@@ -51,6 +65,7 @@ class BuildKnowledgeSkillTest(unittest.TestCase):
         for card in (
             "[SEC-01 | 확정 | docs/PRIVACY.md] 한 줄\n둘\n셋\n넷\n",
             "[SEC-01 |   | docs/PRIVACY.md] 상태가 비어 있음\n",
+            "[SEC-01 | 검토함 | docs/PRIVACY.md] 허용되지 않은 상태\n",
             "[SEC-01 | 확정 | ../PRIVACY.md] 저장소 외부 원본\n",
             "[ARCH-01 | 확정 | docs/OTHER.md] 중복 ID\n",
         ):
@@ -58,6 +73,134 @@ class BuildKnowledgeSkillTest(unittest.TestCase):
                 (self.atoms / "invalid.txt").write_text(card, encoding="utf-8")
                 self.assertEqual(self.run_build().returncode, 1)
                 self.assertEqual(tuple(output.read_bytes() for output in self.outputs), before)
+
+    def test_strict_secrets_and_email_fail_without_printing_values(self):
+        self.assertEqual(self.run_build().returncode, 0)
+        before = tuple(output.read_bytes() for output in self.outputs)
+        for prefix, payload in (
+            ("ghp_", "FAKE12345678"),
+            ("sk-", "test-fake123"),
+            ("AIza", "synthetic123"),
+            ("Bearer ", "test.J1J2J3"),
+        ):
+            with self.subTest(prefix=prefix):
+                value = prefix + payload
+                self.write_card("SEC-01", f"테스트 값 {value}")
+                result = self.run_build()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("민감정보", result.stderr)
+                self.assertNotIn(value, result.stdout + result.stderr)
+                self.assertEqual(tuple(output.read_bytes() for output in self.outputs), before)
+
+        email = "sample" + "@example.invalid"
+        self.write_card("SEC-01", f"[테스트] {email}")
+        result = self.run_build()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("민감정보", result.stderr)
+        self.assertNotIn(email, result.stdout + result.stderr)
+
+        self.write_card("SEC-01", "정상 본문")
+        sensitive_name = "DEC-1_" + "ghp_" + "FAKE12345678.txt"
+        (self.atoms / sensitive_name).write_text("테스트", encoding="utf-8")
+        result = self.run_build()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("<카드명 마스킹>", result.stderr)
+        self.assertNotIn(sensitive_name, result.stderr)
+
+    def test_require_sources_is_independent_of_strict(self):
+        self.assertEqual(self.run_build().returncode, 0)
+        before = tuple(output.read_bytes() for output in self.outputs)
+        result = self.run_script("build_knowledge_skill.py", "--require-sources")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("원본 문서 없음", result.stderr)
+        self.assertEqual(tuple(output.read_bytes() for output in self.outputs), before)
+
+        (self.root / "docs" / "ARCHITECTURE.md").write_text("Architecture", encoding="utf-8")
+        result = self.run_build("--require-sources")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("원본 문서 없음", self.outputs[1].read_text(encoding="utf-8"))
+
+    def test_numeric_order_and_statuses_with_inactive_card_kept_in_jsonl(self):
+        statuses = ("확정", "제안", "미결정", "예정", "진행", "검증", "차단", "폐기")
+        numbers = (2, 3, 5, 7, 10, 12, 19, 30)
+        for number, status in zip(numbers, statuses):
+            self.write_card(f"DEC-{number}", "고유 결정사항", status)
+        self.assertEqual(self.run_build().returncode, 0)
+        records = self.records()[1:]
+        self.assertEqual([atom["id"] for atom in records], [f"DEC-{number}" for number in numbers])
+        self.assertEqual([atom["status"] for atom in records], list(statuses))
+        self.assertEqual([atom["active"] for atom in records], [True] * 7 + [False])
+        skill = self.outputs[1].read_text(encoding="utf-8")
+        self.assertLess(skill.index("`DEC-2`"), skill.index("`DEC-10`"))
+        self.assertNotIn("`DEC-30`", skill)
+        self.assertIn("폐기 카드 1개", skill)
+
+    def test_content_hash_ignores_whitespace_and_unicode_composition(self):
+        self.write_card("DEC-2", "Cafe\u0301\t  분리\n처리")
+        self.assertEqual(self.run_build().returncode, 0)
+        before = self.records()[1]
+        self.write_card("DEC-2", "Café 분리 처리", status="제안")
+        self.assertEqual(self.run_build().returncode, 0)
+        after = self.records()[1]
+        self.assertEqual(after["text"], "Café 분리 처리")
+        self.assertEqual(after["char_count"], len(after["text"]))
+        self.assertEqual(before["content_hash"], after["content_hash"])
+        self.write_card("DEC-2", "Café 통합 처리")
+        self.assertEqual(self.run_build().returncode, 0)
+        self.assertNotEqual(before["content_hash"], self.records()[1]["content_hash"])
+
+    def test_compact_skill_keeps_recent_cards_and_full_index(self):
+        for number in range(1, 50):
+            self.write_card(f"DEC-{number}", "검색할 계획")
+        self.assertEqual(self.run_build().returncode, 0)
+        skill = self.outputs[1].read_text(encoding="utf-8")
+        self.assertIn("`DEC-1`", skill)
+        self.write_card("SEC-1", "별도 보안 정책")
+        self.assertEqual(self.run_build().returncode, 0)
+        skill = self.outputs[1].read_text(encoding="utf-8")
+        self.assertIn("결정사항 (활성 49개)", skill)
+        self.assertIn("`DEC-47`", skill)
+        self.assertLess(skill.index("`DEC-49`"), skill.index("`DEC-48`"))
+        self.assertIn("`SEC-1`", skill)
+        self.assertNotIn("`DEC-46`", skill)
+        self.assertIn("scripts/search_atoms.py", skill)
+        self.assertEqual(len(self.records()), 51)
+        search = self.run_script("search_atoms.py", "DEC-1", "--json", "--top-k", "1")
+        self.assertEqual(search.returncode, 0, search.stderr)
+        self.assertEqual(json.loads(search.stdout)[0]["id"], "DEC-1")
+
+    def test_search_ranks_phrase_supports_filters_and_formats(self):
+        self.write_card("DEC-2", "회의 저장 규칙 확인")
+        self.write_card("DEC-3", "회의 전 규칙을 저장한다")
+        self.write_card("DEC-4", "회의 저장 초안", "예정")
+        self.write_card("DEC-10", "회의 저장 규칙 예전 버전", "폐기")
+        self.write_card("SEC-01", "회의 저장 파일 보호")
+        self.assertEqual(self.run_build().returncode, 0)
+
+        result = self.run_script("search_atoms.py", "회의", "저장", "--category", "DEC", "--json", "--top-k", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row["id"] for row in json.loads(result.stdout)], ["DEC-2", "DEC-4"])
+
+        result = self.run_script("search_atoms.py", "회의 저장", "--category", "결정사항", "--status", "예정")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DEC-4 [예정]", result.stdout)
+        self.assertNotIn("SEC-01", result.stdout)
+
+        result = self.run_script("search_atoms.py", "--status", "폐기", "--json")
+        self.assertEqual(json.loads(result.stdout), [])
+        result = self.run_script("search_atoms.py", "--status", "폐기", "--include-inactive", "--json")
+        self.assertEqual([row["id"] for row in json.loads(result.stdout)], ["DEC-10"])
+
+    def test_search_errors_do_not_echo_index_content(self):
+        result = self.run_script("search_atoms.py", "--json")
+        self.assertEqual(result.returncode, 1)
+        result = self.run_script("search_atoms.py", "--top-k", "0")
+        self.assertEqual(result.returncode, 2)
+        self.outputs[0].write_text("invalid JSONL marker\n", encoding="utf-8")
+        result = self.run_script("search_atoms.py", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("1번째 줄", result.stderr)
+        self.assertNotIn("invalid JSONL marker", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
