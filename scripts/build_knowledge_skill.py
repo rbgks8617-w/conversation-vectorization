@@ -20,13 +20,17 @@ HEADER = re.compile(r"^\[([^|\]]+)\|([^|\]]+)\|([^|\]]+)\]\s*(.*)$")
 STATUSES = ("확정", "제안", "미결정", "예정", "진행", "검증", "차단", "폐기")
 SENSITIVE = re.compile(
     r"(?<![a-z0-9])(?:gh[pousr]_[a-z0-9]{4,}|github_pat_[a-z0-9_]{8,}|"
-    r"AIza[a-z0-9_-]{8,}|Bearer\s+[a-z0-9._~+/=-]{8,})"
-    r"|(?<![a-z0-9-])sk-[a-z0-9_-]{6,}"
+    r"AIza[a-z0-9_-]{8,})"
+    r"|(?<![a-z0-9-])sk-(?:(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|[a-z0-9]{20,})(?![a-z0-9_-])"
+    r"|(?<![a-z0-9])Authorization[ \t]*:[ \t]*Bearer[ \t]+[a-z0-9._~+/=-]{8,}"
+    r"|(?<![a-z0-9])Bearer[ \t]+(?:[a-z0-9]{24,}|"
+    r"(?=[a-z0-9._~+/=-]*[0-9])[a-z0-9._~+/=-]{8,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)"
     r"|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b",
     re.IGNORECASE | re.ASCII,
 )
 CARD_LIMIT = 50
-RECENT_PER_CATEGORY = 3
+BLOCKED_LIMIT = 5
+RECENT_PER_CATEGORY = 2
 CATEGORIES = {
     "ACT": "후속 작업",
     "ARCH": "아키텍처",
@@ -87,6 +91,15 @@ def parse_atom(path: Path, strict: bool) -> dict:
         "active": status != "폐기",
         "char_count": len(normalized),
     }
+
+
+def render_cards(markdown: list[str], cards: list[dict], source_available: dict[str, bool]) -> None:
+    for card in cards:
+        source = card["source_path"]
+        missing = "" if source_available[source] else " · 원본 문서 없음"
+        markdown.append(f"- **`{card['id']}`** ({card['status']}) · 원본 `{source}`{missing}")
+        markdown.extend(f"  - {line}" for line in card["lines"])
+    markdown.append("")
 
 
 def build(strict: bool, require_sources: bool) -> int:
@@ -154,18 +167,27 @@ def build(strict: bool, require_sources: bool) -> int:
     inactive_count = len(ordered) - sum(len(entries) for entries in grouped.values())
     if inactive_count:
         markdown.extend([f"폐기 카드 {inactive_count}개는 JSONL에 보관됩니다.", ""])
+    pinned_ids = set()
     if compact:
-        markdown.extend([f"카테고리별 활성 카드 수와 번호가 큰 카드 최대 {RECENT_PER_CATEGORY}개를 표시합니다.", ""])
+        markdown.extend([
+            "카테고리별 활성 건수, 가장 낮은 번호의 확정 카드, 가장 높은 번호의 활성 카드 최대 2개를 표시합니다.",
+            "",
+        ])
+        blocked = [atom for atom in ordered if atom["active"] and atom["status"] == "차단"][:BLOCKED_LIMIT]
+        if blocked:
+            markdown.extend(["## 우선 확인할 차단 카드", ""])
+            render_cards(markdown, blocked, source_available)
+            pinned_ids = {atom["id"] for atom in blocked}
     for category, entries in sorted(grouped.items()):
         markdown.append(f"## {category}" + (f" (활성 {len(entries)}개)" if compact else ""))
         markdown.append("")
-        visible = reversed(entries[-RECENT_PER_CATEGORY:]) if compact else entries
-        for atom in visible:
-            source = atom["source_path"]
-            missing = "" if source_available[source] else " · 원본 문서 없음"
-            markdown.append(f"- **`{atom['id']}`** ({atom['status']}) · 원본 `{source}`{missing}")
-            markdown.extend(f"  - {line}" for line in atom["lines"])
-        markdown.append("")
+        visible = entries
+        if compact:
+            baseline = next((atom for atom in entries if atom["status"] == "확정"), None)
+            excluded_ids = pinned_ids | ({baseline["id"]} if baseline else set())
+            remaining = [atom for atom in reversed(entries) if atom["id"] not in excluded_ids]
+            visible = ([baseline] if baseline else []) + remaining[:RECENT_PER_CATEGORY]
+        render_cards(markdown, visible, source_available)
 
     index = "".join(json.dumps(atom, ensure_ascii=False) + "\n" for atom in ordered)
     SKILL_OUT.parent.mkdir(parents=True, exist_ok=True)

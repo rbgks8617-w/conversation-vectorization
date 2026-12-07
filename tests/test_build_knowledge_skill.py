@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -79,9 +80,12 @@ class BuildKnowledgeSkillTest(unittest.TestCase):
         before = tuple(output.read_bytes() for output in self.outputs)
         for prefix, payload in (
             ("ghp_", "FAKE12345678"),
-            ("sk-", "test-fake123"),
+            ("sk-", "FauxToken123" * 3),
+            ("sk-proj-", "Synthetic_Key-Tag" * 3),
             ("AIza", "synthetic123"),
             ("Bearer ", "test.J1J2J3"),
+            ("Bearer ", "eyJfake.synthetic.signature"),
+            ("Authorization: Bearer ", "syntheticopaque"),
         ):
             with self.subTest(prefix=prefix):
                 value = prefix + payload
@@ -98,14 +102,31 @@ class BuildKnowledgeSkillTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("민감정보", result.stderr)
         self.assertNotIn(email, result.stdout + result.stderr)
+        self.assertEqual(tuple(output.read_bytes() for output in self.outputs), before)
 
         self.write_card("SEC-01", "정상 본문")
-        sensitive_name = "DEC-1_" + "ghp_" + "FAKE12345678.txt"
-        (self.atoms / sensitive_name).write_text("테스트", encoding="utf-8")
+        for value in ("ghp_" + "FAKE12345678", email):
+            with self.subTest(kind="sensitive filename"):
+                card = self.atoms / f"DEC-1_{value}.txt"
+                card.write_text("테스트", encoding="utf-8")
+                result = self.run_build()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("<카드명 마스킹>", result.stderr)
+                self.assertNotIn(value, result.stdout + result.stderr)
+                self.assertEqual(tuple(output.read_bytes() for output in self.outputs), before)
+                card.unlink()
+
+    def test_strict_accepts_technical_prose_and_code_paths(self):
+        self.write_card(
+            "SEC-01",
+            "task-runner와 risk-management는 src/sk-runtime-helper.ts에서 실행한다.\n"
+            "Bearer authentication은 Authorization: Bearer <token> 형태를 사용한다.\n"
+            "packages/@scope/runtime-v2의 sk-component는 request-routing을 담당한다.",
+        )
         result = self.run_build()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("<카드명 마스킹>", result.stderr)
-        self.assertNotIn(sensitive_name, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sk-runtime-helper.ts", self.records()[1]["text"])
+        self.assertEqual(result.stderr, "")
 
     def test_require_sources_is_independent_of_strict(self):
         self.assertEqual(self.run_build().returncode, 0)
@@ -155,19 +176,52 @@ class BuildKnowledgeSkillTest(unittest.TestCase):
         self.assertEqual(self.run_build().returncode, 0)
         skill = self.outputs[1].read_text(encoding="utf-8")
         self.assertIn("`DEC-1`", skill)
+        self.assertIn("`DEC-47`", skill)
         self.write_card("SEC-1", "별도 보안 정책")
         self.assertEqual(self.run_build().returncode, 0)
         skill = self.outputs[1].read_text(encoding="utf-8")
         self.assertIn("결정사항 (활성 49개)", skill)
-        self.assertIn("`DEC-47`", skill)
+        self.assertIn("`DEC-1`", skill)
         self.assertLess(skill.index("`DEC-49`"), skill.index("`DEC-48`"))
         self.assertIn("`SEC-1`", skill)
-        self.assertNotIn("`DEC-46`", skill)
+        self.assertNotIn("`DEC-47`", skill)
         self.assertIn("scripts/search_atoms.py", skill)
         self.assertEqual(len(self.records()), 51)
-        search = self.run_script("search_atoms.py", "DEC-1", "--json", "--top-k", "1")
+        search = self.run_script("search_atoms.py", "DEC-47", "--json", "--top-k", "1")
         self.assertEqual(search.returncode, 0, search.stderr)
-        self.assertEqual(json.loads(search.stdout)[0]["id"], "DEC-1")
+        self.assertEqual(json.loads(search.stdout)[0]["id"], "DEC-47")
+
+    def test_compact_skill_prioritizes_blockers_and_baselines_without_duplicates(self):
+        for number in range(10, 56):
+            self.write_card(f"DEC-{number}", "계획 카드")
+        self.write_card("ARCH-00", "제안 카드", "제안")
+        self.write_card("ARCH-02", "후속 구조 결정")
+        self.write_card("ARCH-12", "진행 중인 구조 변경", "진행")
+        self.write_card("ARCH-99", "최신 구조 차단", "차단")
+        self.write_card("SEC-00", "보안 기준")
+        for number in range(1, 7):
+            self.write_card(f"SEC-{number}", "보안 차단", "차단")
+        self.write_card("SEC-9", "폐기된 카드", "폐기")
+
+        self.assertEqual(self.run_build().returncode, 0)
+        skill = self.outputs[1].read_text(encoding="utf-8")
+        sections = dict(section.split("\n", 1) for section in skill.split("\n## ")[1:])
+
+        def card_ids(section):
+            return re.findall(r"^- \*\*`([^`]+)`", section, flags=re.MULTILINE)
+
+        self.assertEqual(
+            card_ids(sections["우선 확인할 차단 카드"]),
+            ["ARCH-99", "SEC-1", "SEC-2", "SEC-3", "SEC-4"],
+        )
+        self.assertLess(skill.index("## 우선 확인할 차단 카드"), skill.index("## 결정사항 (활성"))
+        self.assertEqual(card_ids(sections["아키텍처 (활성 5개)"]), ["ARCH-01", "ARCH-12", "ARCH-02"])
+        self.assertEqual(card_ids(sections["보안 · 개인정보 (활성 7개)"]), ["SEC-00", "SEC-6", "SEC-5"])
+        self.assertEqual(len(card_ids(skill)), len(set(card_ids(skill))))
+        self.assertNotIn("`SEC-9`", skill)
+        self.assertIn("SEC-9", [atom["id"] for atom in self.records()])
+        self.assertEqual(self.run_build().returncode, 0)
+        self.assertEqual(self.outputs[1].read_text(encoding="utf-8"), skill)
 
     def test_search_ranks_phrase_supports_filters_and_formats(self):
         self.write_card("DEC-2", "회의 저장 규칙 확인")
