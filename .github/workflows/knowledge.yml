@@ -18,6 +18,6 @@ jobs:
       - name: Verify knowledge files
         run: |
           python -B -m unittest discover -s tests
-          python scripts/build_knowledge_skill.py --strict
+          python scripts/build_knowledge_skill.py --strict --require-sources
           git ls-files --error-unmatch -- docs/atoms/index.jsonl skills/conversation-vectorization/SKILL.md
           git diff --exit-code -- docs/atoms/index.jsonl skills/conversation-vectorization/SKILL.md
